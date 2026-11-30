@@ -1,10 +1,6 @@
 name: EGCE mixed-difficulty shifted-law one-shot
 on:
   workflow_dispatch:
-  pull_request:
-    types: [synchronize]
-    paths:
-      - .github/workflows/egce-mixed-difficulty-one-shot.yml
 permissions:
   contents: read
 concurrency:
