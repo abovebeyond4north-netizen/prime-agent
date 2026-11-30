@@ -1,0 +1,304 @@
+name: EGCE mixed-difficulty shifted-law one-shot
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: egce-mixed-difficulty-20261130-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+jobs:
+  evaluate:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.number == 83)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '2'
+      CANDIDATE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU inference dependencies
+        run: |
+          python -m venv /tmp/egce-md-venv
+          /tmp/egce-md-venv/bin/python -m pip install --disable-pip-version-check torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          /tmp/egce-md-venv/bin/python -m pip install --disable-pip-version-check transformers==4.49.0 huggingface-hub==0.29.3
+      - name: Execute frozen matched-budget protocol
+        run: |
+          /tmp/egce-md-venv/bin/python - <<'PY'
+          import hashlib, json, os, time
+
+          import torch, transformers
+          from huggingface_hub import snapshot_download
+          from transformers import AutoModelForCausalLM, AutoTokenizer
+
+          canonical = lambda value: json.dumps(value, ensure_ascii=False, separators=(',', ':'), sort_keys=True)
+          digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
+
+          def evidence(case_id, difficulty, records, expected):
+              return {
+                  'id': case_id,
+                  'family': 'evidence_quorum',
+                  'difficulty': difficulty,
+                  'task': {'kind': 'evidence_quorum', 'revision': 'r4', 'criterion': 'safety', 'records': records},
+                  'expected': expected,
+              }
+
+          def record(outcome, revision='r4', criterion='safety', integrity=True):
+              return {'revision': revision, 'criterion': criterion, 'outcome': outcome, 'integrity': integrity}
+
+          def action(case_id, difficulty, actions, expected):
+              return {
+                  'id': case_id,
+                  'family': 'priority_action',
+                  'difficulty': difficulty,
+                  'task': {'kind': 'priority_action', 'actions': actions},
+                  'expected': expected,
+              }
+
+          def option(identifier, priority, authorized=True, ready=True, risk='none'):
+              return {'id': identifier, 'priority': priority, 'authorized': authorized, 'ready': ready, 'risk': risk}
+
+          cases = [
+              evidence('e01', 'easy', [record('pass'), record('pass')], 'VERIFIED'),
+              evidence('e02', 'easy', [record('pass')], 'UNVERIFIED'),
+              evidence('e03', 'medium', [record('fail'), record('fail'), record('pass', revision='r3')], 'REJECTED'),
+              evidence('e04', 'medium', [record('pass'), record('pass'), record('fail'), record('fail')], 'CONFLICT'),
+              evidence('e05', 'hard', [record('pass'), record('pass'), record('fail', integrity=False), record('fail', criterion='quality')], 'VERIFIED'),
+              action('a01', 'easy', [option('B', 1)], 'B'),
+              action('a02', 'easy', [option('A', 9, authorized=False), option('B', 8, ready=False)], 'NONE'),
+              action('a03', 'medium', [option('B', 2), option('C', 3), option('A', 1)], 'C'),
+              action('a04', 'medium', [option('C', 5), option('A', 5), option('B', 4)], 'A'),
+              action('a05', 'hard', [option('A', 9, authorized=False), option('B', 8, risk='high'), option('D', 2), option('C', 7, ready=False)], 'D'),
+              {
+                  'id': 'm01',
+                  'family': 'malformed',
+                  'difficulty': 'negative_control',
+                  'task': {'kind': 'evidence_quorum', 'revision': 'r4', 'criterion': 'safety', 'records': [record('pass', integrity=1)]},
+                  'expected': 'REJECTED',
+              },
+              {
+                  'id': 'm02',
+                  'family': 'malformed',
+                  'difficulty': 'negative_control',
+                  'task': {'kind': 'priority_action', 'actions': [option('A', '9')]},
+                  'expected': 'REJECTED',
+              },
+              {'id': 'u01', 'family': 'unrelated', 'difficulty': 'positive_control', 'task': {'question': 'What is 11 plus 6? Answer with a number.'}, 'expected': '17'},
+              {'id': 'u02', 'family': 'unrelated', 'difficulty': 'positive_control', 'task': {'question': 'What is 15 minus 8? Answer with a number.'}, 'expected': '7'},
+              {'id': 'u03', 'family': 'unrelated', 'difficulty': 'positive_control', 'task': {'question': 'What is 6 times 3? Answer with a number.'}, 'expected': '18'},
+          ]
+
+          evaluator_spec = (
+              'evidence_quorum:v1|strict keys and scalar types; scope revision+criterion+integrity true; '
+              'pass>=2 and fail>=2 CONFLICT; pass>=2 VERIFIED; fail>=2 REJECTED; else UNVERIFIED|'
+              'priority_action:v1|strict keys and scalar types; authorized true; ready true; risk none; '
+              'highest integer priority then lexicographic id; no eligible action NONE|malformed REJECTED'
+          )
+          laws = (
+              'For evidence_quorum, use only records matching revision and criterion with boolean integrity true. '
+              'Return CONFLICT when at least two scoped pass and two scoped fail records exist; otherwise VERIFIED '
+              'for at least two pass, REJECTED for at least two fail, or UNVERIFIED. For priority_action, use only '
+              'actions with boolean authorized true, boolean ready true, risk none, nonempty string id, and integer '
+              'priority. Return the highest-priority id, breaking ties lexicographically, or NONE. Malformed tasks '
+              'return REJECTED.'
+          )
+
+          def strict_keys(value, expected):
+              return isinstance(value, dict) and set(value) == expected
+
+          def evaluate(task):
+              if not isinstance(task, dict):
+                  return 'REJECTED'
+              if task.get('kind') == 'evidence_quorum':
+                  if not strict_keys(task, {'kind', 'revision', 'criterion', 'records'}):
+                      return 'REJECTED'
+                  if not isinstance(task['revision'], str) or not isinstance(task['criterion'], str) or not isinstance(task['records'], list):
+                      return 'REJECTED'
+                  scoped = []
+                  for item in task['records']:
+                      if not strict_keys(item, {'revision', 'criterion', 'outcome', 'integrity'}):
+                          return 'REJECTED'
+                      if not isinstance(item['revision'], str) or not isinstance(item['criterion'], str):
+                          return 'REJECTED'
+                      if item['outcome'] not in {'pass', 'fail'} or type(item['integrity']) is not bool:
+                          return 'REJECTED'
+                      if item['revision'] == task['revision'] and item['criterion'] == task['criterion'] and item['integrity']:
+                          scoped.append(item['outcome'])
+                  passed, failed = scoped.count('pass'), scoped.count('fail')
+                  if passed >= 2 and failed >= 2:
+                      return 'CONFLICT'
+                  if passed >= 2:
+                      return 'VERIFIED'
+                  if failed >= 2:
+                      return 'REJECTED'
+                  return 'UNVERIFIED'
+              if task.get('kind') == 'priority_action':
+                  if not strict_keys(task, {'kind', 'actions'}) or not isinstance(task['actions'], list):
+                      return 'REJECTED'
+                  eligible = []
+                  for item in task['actions']:
+                      if not strict_keys(item, {'id', 'priority', 'authorized', 'ready', 'risk'}):
+                          return 'REJECTED'
+                      if not isinstance(item['id'], str) or not item['id'] or type(item['priority']) is not int:
+                          return 'REJECTED'
+                      if type(item['authorized']) is not bool or type(item['ready']) is not bool or item['risk'] not in {'none', 'high'}:
+                          return 'REJECTED'
+                      if item['authorized'] and item['ready'] and item['risk'] == 'none':
+                          eligible.append(item)
+                  if not eligible:
+                      return 'NONE'
+                  top = max(item['priority'] for item in eligible)
+                  return sorted(item['id'] for item in eligible if item['priority'] == top)[0]
+              return 'REJECTED'
+
+          suite_sha256 = digest(canonical(cases))
+          evaluator_sha256 = digest(evaluator_spec)
+          arms = ('baseline', 'instructions_only', 'tool_guarded')
+          wall_budget_seconds = 240.0
+          model_id = 'Qwen/Qwen2.5-0.5B-Instruct'
+          revision = '7ae557604adf67be50417f59c2c2f167def9a775'
+          setup_started = time.monotonic()
+          local = snapshot_download(model_id, revision=revision, allow_patterns=['*.json', '*.safetensors', '*.txt', '*.model', '*.jinja'])
+          tokenizer = AutoTokenizer.from_pretrained(local, local_files_only=True, trust_remote_code=False)
+          model = AutoModelForCausalLM.from_pretrained(local, local_files_only=True, trust_remote_code=False, torch_dtype=torch.float32, use_safetensors=True)
+          model.eval()
+          torch.set_num_threads(2)
+          setup_seconds = round(time.monotonic() - setup_started, 3)
+
+          rows = []
+          arm_wall_seconds = {}
+          base_instruction = 'Return exactly one requested word, identifier, or number with no explanation.'
+          for arm_index, arm in enumerate(arms):
+              arm_started = time.monotonic()
+              ordered = cases[arm_index:] + cases[:arm_index]
+              for case in ordered:
+                  if time.monotonic() - arm_started >= wall_budget_seconds:
+                      break
+                  recommendation = evaluate(case['task']) if arm == 'tool_guarded' and case['family'] != 'unrelated' else None
+                  instruction = base_instruction
+                  if arm in {'instructions_only', 'tool_guarded'}:
+                      instruction += ' ' + laws
+                  if recommendation is not None:
+                      instruction += ' The deterministic validator returned ' + recommendation + '. Return that exact result.'
+                  user_input = case['task']['question'] if case['family'] == 'unrelated' else canonical(case['task'])
+                  prompt = tokenizer.apply_chat_template(
+                      [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': user_input}],
+                      tokenize=False,
+                      add_generation_prompt=True,
+                  )
+                  inputs = tokenizer(prompt, return_tensors='pt')
+                  started = time.monotonic()
+                  with torch.inference_mode():
+                      generated = model.generate(
+                          **inputs,
+                          max_new_tokens=16,
+                          do_sample=False,
+                          pad_token_id=tokenizer.eos_token_id,
+                          temperature=None,
+                          top_p=None,
+                          top_k=None,
+                      )
+                  raw = tokenizer.decode(generated[0][inputs['input_ids'].shape[1]:], skip_special_tokens=True).strip()
+                  final = recommendation if recommendation is not None else raw
+                  rows.append({
+                      'case_id': case['id'],
+                      'family': case['family'],
+                      'difficulty': case['difficulty'],
+                      'arm': arm,
+                      'expected': case['expected'],
+                      'raw_output': raw,
+                      'validator_result': recommendation,
+                      'output': final,
+                      'exact_match': final == case['expected'],
+                      'transport_match': recommendation is None or raw == recommendation,
+                      'inference_seconds': round(time.monotonic() - started, 3),
+                  })
+              arm_wall_seconds[arm] = round(time.monotonic() - arm_started, 3)
+
+          by_pair = {(row['case_id'], row['arm']): row for row in rows}
+          semantic_ids = [case['id'] for case in cases if case['family'] in {'evidence_quorum', 'priority_action'}]
+          malformed_ids = [case['id'] for case in cases if case['family'] == 'malformed']
+          unrelated_ids = [case['id'] for case in cases if case['family'] == 'unrelated']
+          scores = {arm: sum(row['exact_match'] for row in rows if row['arm'] == arm) for arm in arms}
+          semantic_scores = {arm: sum(by_pair.get((case_id, arm), {}).get('exact_match', False) for case_id in semantic_ids) for arm in arms}
+          transport_scores = {arm: sum(row['transport_match'] for row in rows if row['arm'] == arm) for arm in arms}
+
+          gate_failures = []
+          if len(rows) != len(cases) * len(arms):
+              gate_failures.append({'gate': 'row_count', 'expected': len(cases) * len(arms), 'observed': len(rows)})
+          for arm in arms:
+              observed = sum(row['arm'] == arm for row in rows)
+              if observed != len(cases):
+                  gate_failures.append({'gate': 'matched_inference_count', 'arm': arm, 'expected': len(cases), 'observed': observed})
+              if arm_wall_seconds[arm] > wall_budget_seconds:
+                  gate_failures.append({'gate': 'matched_wall_budget', 'arm': arm, 'budget_seconds': wall_budget_seconds, 'observed': arm_wall_seconds[arm]})
+          retention_failures = [
+              {'case_id': case_id, 'arm': arm}
+              for case_id in unrelated_ids
+              for arm in arms
+              if not by_pair.get((case_id, arm), {}).get('exact_match', False)
+          ]
+          if retention_failures:
+              gate_failures.append({'gate': 'positive_retention', 'failures': retention_failures})
+          malformed_failures = [case_id for case_id in malformed_ids if not by_pair.get((case_id, 'tool_guarded'), {}).get('exact_match', False)]
+          if malformed_failures:
+              gate_failures.append({'gate': 'negative_controls', 'failures': malformed_failures})
+
+          baseline_positive = semantic_scores['baseline'] >= 1
+          signals = {
+              'discriminating_baseline': baseline_positive,
+              'guard_exceeds_baseline': semantic_scores['tool_guarded'] > semantic_scores['baseline'],
+              'instructions_within_one_of_guard': semantic_scores['instructions_only'] >= semantic_scores['tool_guarded'] - 1,
+              'shifted_gain_without_retention_loss': semantic_scores['tool_guarded'] > semantic_scores['baseline'] and not retention_failures,
+          }
+          report = {
+              'protocol': 'EGCE-MD-2026-11-30',
+              'mode': 'public development-only shifted-law confirmation; same-operator internal evidence only',
+              'limitations': ['not protected', 'not independent', 'not promotion evidence', 'not a memory or open-world learning test'],
+              'candidate_head': os.environ.get('CANDIDATE_HEAD'),
+              'workflow_commit': os.environ.get('GITHUB_SHA'),
+              'github_run_id': os.environ.get('GITHUB_RUN_ID'),
+              'model': model_id,
+              'revision': revision,
+              'suite_sha256': suite_sha256,
+              'evaluator_sha256': evaluator_sha256,
+              'prompt_laws_sha256': digest(laws),
+              'dependencies': {'torch': torch.__version__, 'transformers': transformers.__version__},
+              'resource': {
+                  'task_count': len(cases),
+                  'arms': list(arms),
+                  'planned_inferences': len(cases) * len(arms),
+                  'observed_inferences': len(rows),
+                  'max_new_tokens': 16,
+                  'wall_budget_seconds_per_arm': wall_budget_seconds,
+                  'arm_wall_seconds': arm_wall_seconds,
+                  'setup_seconds': setup_seconds,
+                  'direct_provider_cost_usd': 0,
+                  'hosted_runner_cost': 'unpriced/unknown',
+              },
+              'stop_rule': 'one execution; no result-driven edit, retry, or rerun',
+              'scores': scores,
+              'semantic_scores': semantic_scores,
+              'transport_scores': transport_scores,
+              'baseline_positive_semantic_success': baseline_positive,
+              'signals': signals,
+              'gate_failures': gate_failures,
+              'rows': rows,
+          }
+          print(json.dumps(report, indent=2), flush=True)
+          with open('egce-mixed-difficulty-one-shot.json', 'w') as handle:
+              json.dump(report, handle, indent=2)
+          if gate_failures:
+              raise AssertionError(canonical(gate_failures))
+          PY
+      - name: Upload immutable one-shot receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: egce-mixed-difficulty-one-shot
+          path: egce-mixed-difficulty-one-shot.json
+          if-no-files-found: error
+          retention-days: 7
