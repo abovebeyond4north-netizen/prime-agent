@@ -1,0 +1,38 @@
+name: Recursive AI persistent retention contract
+
+on:
+  pull_request:
+    branches:
+      - recursive-ai/procedure-memory-ablation
+    paths:
+      - recursive-ai/research/skill_contract.py
+      - recursive-ai/tests/test_skill_contract.py
+      - .github/workflows/recursive-ai-persistent-retention.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Repository check
+        run: npm run check
+      - name: Compile and run focused retention tests
+        working-directory: recursive-ai
+        run: |
+          python3 -m py_compile research/skill_contract.py tests/test_skill_contract.py
+          python3 -m unittest tests.test_skill_contract.ContractTests -v
