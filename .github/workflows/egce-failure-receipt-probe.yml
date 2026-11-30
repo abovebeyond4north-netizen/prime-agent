@@ -1,11 +1,7 @@
 name: EGCE failed-job receipt probe
 
 on:
-  pull_request:
-    branches:
-      - main
-    paths:
-      - .github/workflows/egce-failure-receipt-probe.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
