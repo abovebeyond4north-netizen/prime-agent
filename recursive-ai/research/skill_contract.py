@@ -20,6 +20,34 @@ from research.oracle_process import acquire_via_process
 from sandbox.runner import SandboxRunner
 
 FORMAT = 'contained-public-skill-1'
+RETENTION_CASES = 128
+
+
+def retention_contract(task, cases):
+    cases = json.loads(json.dumps(cases))
+    expected = task.expected(cases)
+    digest = hashlib.sha256(json.dumps(
+        [task.key, cases, expected, suite_digest()],
+        sort_keys=True, separators=(',', ':')
+    ).encode()).hexdigest()
+    return {'cases': cases, 'expected': expected, 'sha256': digest}
+
+
+def read_retention_contract(task, skill):
+    contract = skill.get('retention_contract')
+    if not isinstance(contract, dict) or set(contract) != {'cases', 'expected', 'sha256'}:
+        raise ValueError('missing or malformed persistent retention contract')
+    cases, expected = contract['cases'], contract['expected']
+    if (not isinstance(cases, list) or len(cases) != RETENTION_CASES or
+            not all(isinstance(case, list) for case in cases) or
+            len(json.dumps(cases, separators=(',', ':'))) > 100000 or
+            not isinstance(expected, list) or len(expected) != RETENTION_CASES):
+        raise ValueError('persistent retention contract outside bounds')
+    rebuilt = retention_contract(task, cases)
+    if expected != rebuilt['expected'] or contract['sha256'] != rebuilt['sha256']:
+        raise ValueError('persistent retention contract failed validation')
+    return cases
+
 
 
 def adapter_digest():
@@ -86,6 +114,7 @@ def read_skills(versions, checkpoint):
                 hashlib.sha256(skill['source'].encode()).hexdigest() != skill['source_sha256'] or
                 construct(task.family, skill['hypothesis'], skill['configuration']) != skill['source']):
             raise ValueError('persisted contract does not reconstruct source')
+        read_retention_contract(task, skill)
     return skills
 
 
@@ -163,7 +192,29 @@ def acquire(root, descriptor, public_label, configuration, *, seed=0, max_contai
         retention = {}
         for key, skill in active.items():
             previous = task_contract(skill['descriptor'])
+            persistent_cases = read_retention_contract(previous, skill)
+            try:
+                verifier.check(skill['source'], previous, persistent_cases)
+            except Exception as error:
+                retention[key] = {
+                    'passed': False,
+                    'persistent_contract': {
+                        'passed': False,
+                        'cases': len(persistent_cases),
+                        'sha256': skill['retention_contract']['sha256'],
+                        'error_type': type(error).__name__,
+                    },
+                }
+                result.update(status='retention_failed', retention=retention,
+                              containers=1+runner.container_runs)
+                memory.event(result)
+                return result
             checked = verifier.verify(skill['source'], previous, {})
+            checked['persistent_contract'] = {
+                'passed': True,
+                'cases': len(persistent_cases),
+                'sha256': skill['retention_contract']['sha256'],
+            }
             retention[key] = checked
             if key not in certified({key: {'report': checked}}):
                 result.update(status='retention_failed', retention=retention, containers=1+runner.container_runs)
@@ -178,6 +229,7 @@ def acquire(root, descriptor, public_label, configuration, *, seed=0, max_contai
                           containers=1+runner.container_runs)
             memory.event(result)
             return result
+        candidate['retention_contract'] = retention_contract(task, cases)
         updated = dict(active, **{task.key: candidate})
         manifest = {'format': FORMAT, 'adapter_digest': adapter_digest(), 'skills': updated}
         result.update(status='certified', retention=retention, audit_cases=len(cases),

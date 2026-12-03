@@ -89,6 +89,7 @@ class ContractTests(unittest.TestCase):
         first, second = self.learn(), self.learn(B)
         self.assertEqual(first['status'], 'certified')
         self.assertIn(task_contract(A).key, second['retention'])
+        self.assertTrue(second['retention'][task_contract(A).key]['persistent_contract']['passed'])
         repeat = acquire(self.root, B, lambda n: self.fail('reacquired labels'), CONFIG)
         self.assertEqual((repeat['label_queries'], repeat['containers']), (0, 0))
         activate(self.root, first['checkpoint'])
@@ -123,6 +124,40 @@ class ContractTests(unittest.TestCase):
             result = self.learn(B)
         self.assertEqual(result['status'], 'retention_failed')
         self.assertEqual(self.current(), base['checkpoint'])
+
+    def test_persistent_retention_catches_regression_regenerated_gate_misses(self):
+        base = self.learn()
+        task = task_contract(A)
+        skill = VersionController(self.root).read(base['checkpoint'])['skills'][task.key]
+        remembered = skill['retention_contract']['cases']
+        original = TaskVerifier.check
+
+        def check(verifier, source, checked_task, cases):
+            if checked_task.key == task.key and cases == remembered:
+                raise ValueError('injected remembered regression')
+            return original(verifier, source, checked_task, cases)
+
+        with patch('research.skill_contract.TaskVerifier.check', check):
+            regenerated = TaskVerifier(OracleRunner('regenerated')).verify(skill['source'], task, {})
+            self.assertTrue(regenerated['passed'])
+            result = self.learn(B)
+        self.assertEqual(result['status'], 'retention_failed')
+        self.assertFalse(result['retention'][task.key]['persistent_contract']['passed'])
+        self.assertEqual(self.current(), base['checkpoint'])
+
+    def test_tampered_retention_contract_rejected_before_invocation(self):
+        result = self.learn()
+        versions = VersionController(self.root)
+        manifest = versions.read(result['checkpoint'])
+        manifest['skills'][task_contract(A).key]['retention_contract']['expected'][0] += 1
+        bad = versions.snapshot(manifest, result['checkpoint'])
+        memory = MemoryEngine(self.root)
+        memory.activate(bad)
+        memory.db.close()
+        with self.assertRaisesRegex(ValueError, 'persistent retention contract'), \
+                patch('research.skill_contract.SandboxRunner') as runner:
+            invoke(self.root, task_contract(A).key, 100)
+        runner.assert_not_called()
 
     def test_shifted_audit_failure_preserves_active_checkpoint(self):
         base = self.learn()
