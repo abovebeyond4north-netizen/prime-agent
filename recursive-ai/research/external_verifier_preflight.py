@@ -13,6 +13,7 @@ import hashlib
 import json
 import platform
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Iterable
@@ -173,10 +174,25 @@ def resource_preflight(path: Path, *, minimum_free_gib: int = 60) -> dict[str, o
         raise ValueError("minimum free space must be positive")
     free_bytes = shutil.disk_usage(path).free
     docker = shutil.which("docker")
+    docker_daemon_available = False
+    if docker is not None:
+        try:
+            probe = subprocess.run(
+                [docker, "info", "--format", "{{json .ServerVersion}}"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            docker_daemon_available = probe.returncode == 0
     python_ok = sys.version_info >= (3, 11)
     checks = {
         "python_3_11_or_newer": python_ok,
         "docker_cli_available": docker is not None,
+        "docker_daemon_available": docker_daemon_available,
         "minimum_free_space": free_bytes >= minimum_free_gib * 1024**3,
     }
     return {
