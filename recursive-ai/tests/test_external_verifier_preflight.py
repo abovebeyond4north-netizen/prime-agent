@@ -351,8 +351,11 @@ class ExternalVerifierPreflightTests(unittest.TestCase):
 
     def test_resource_preflight_reports_each_requirement(self):
         disk = type("usage", (), {"total": 100, "used": 20, "free": 70 * 1024**3})
+        daemon = subprocess.CompletedProcess(args=["docker", "info"], returncode=0)
         with patch("research.external_verifier_preflight.shutil.disk_usage", return_value=disk), patch(
             "research.external_verifier_preflight.shutil.which", return_value="/usr/bin/docker"
+        ), patch(
+            "research.external_verifier_preflight.subprocess.run", return_value=daemon
         ):
             report = resource_preflight(self.root)
         self.assertTrue(report["ready"])
@@ -361,11 +364,33 @@ class ExternalVerifierPreflightTests(unittest.TestCase):
         insufficient = type("usage", (), {"total": 100, "used": 80, "free": 20 * 1024**3})
         with patch("research.external_verifier_preflight.shutil.disk_usage", return_value=insufficient), patch(
             "research.external_verifier_preflight.shutil.which", return_value=None
-        ):
+        ), patch("research.external_verifier_preflight.subprocess.run") as run:
             report = resource_preflight(self.root)
         self.assertFalse(report["ready"])
         self.assertFalse(report["checks"]["docker_cli_available"])
+        self.assertFalse(report["checks"]["docker_daemon_available"])
         self.assertFalse(report["checks"]["minimum_free_space"])
+        run.assert_not_called()
+
+    def test_resource_preflight_requires_reachable_docker_daemon(self):
+        disk = type("usage", (), {"total": 100, "used": 20, "free": 70 * 1024**3})
+        unavailable = subprocess.CompletedProcess(args=["docker", "info"], returncode=1)
+        with patch("research.external_verifier_preflight.shutil.disk_usage", return_value=disk), patch(
+            "research.external_verifier_preflight.shutil.which", return_value="/usr/bin/docker"
+        ), patch(
+            "research.external_verifier_preflight.subprocess.run", return_value=unavailable
+        ) as run:
+            report = resource_preflight(self.root)
+        self.assertFalse(report["ready"])
+        self.assertTrue(report["checks"]["docker_cli_available"])
+        self.assertFalse(report["checks"]["docker_daemon_available"])
+        run.assert_called_once_with(
+            ["/usr/bin/docker", "info", "--format", "{{json .ServerVersion}}"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
 
 
 if __name__ == "__main__":
